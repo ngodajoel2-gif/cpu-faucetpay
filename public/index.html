@@ -16,8 +16,7 @@
   <label>Email FaucetPay :</label><br />
   <input id="email" type="email" placeholder="ton-email@exemple.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
 
-  <label>Puissance CPU (Threads) : <span id="threadsVal">2</span></label><br />
-  <input id="threads" type="range" min="1" max="8" value="2" style="width:100%;" />
+  <p>CPU alloué automatiquement (~60 %) : <strong id="threadsInfo">Calcul...</strong></p>
 
   <div class="box">
     <p>Statut : <strong id="status">Arrêté</strong></p>
@@ -32,15 +31,24 @@
     let running = false;
     let workers = [];
     let tickInterval = null;
+    let hashesDoneSinceTick = 0;
 
     const emailEl = document.getElementById("email");
-    const threadsEl = document.getElementById("threads");
-    const threadsValEl = document.getElementById("threadsVal");
+    const threadsInfoEl = document.getElementById("threadsInfo");
     const statusEl = document.getElementById("status");
     const balanceEl = document.getElementById("balance");
     const paidEl = document.getElementById("paid");
     const toggleBtn = document.getElementById("toggleBtn");
     const logEl = document.getElementById("log");
+
+    function getAutoThreads() {
+      const cores = navigator.hardwareConcurrency || 2;
+      const target = Math.round(cores * 0.6);
+      return Math.max(1, Math.min(target, Math.max(1, cores - 1)));
+    }
+
+    const autoThreads = getAutoThreads();
+    threadsInfoEl.textContent = `${autoThreads} thread(s) sur ${navigator.hardwareConcurrency || 2} cœur(s)`;
 
     function log(msg) {
       const time = new Date().toLocaleTimeString();
@@ -48,31 +56,48 @@
       logEl.scrollTop = logEl.scrollHeight;
     }
 
-    threadsEl.addEventListener("input", () => {
-      threadsValEl.textContent = threadsEl.value;
-    });
-
     function createCpuWorker() {
       const code = `
+        let active = false;
         self.onmessage = function(e) {
-          const load = e.data.load || 1;
-          setInterval(() => {
-            let x = 0;
-            const iterations = 1500000 * load;
-            for (let i = 0; i < iterations; i++) {
-              x += Math.sqrt(i) * Math.sin(i);
-            }
-            self.postMessage({ done: true, hashSample: x.toFixed(2) });
-          }, 1000);
+          if (e.data.cmd === "start") {
+            active = true;
+            runChunk(e.data.chunkSize || 600000);
+          } else if (e.data.cmd === "stop") {
+            active = false;
+          }
         };
+        function runChunk(iterations) {
+          if (!active) return;
+          let acc = 0;
+          for (let i = 0; i < iterations; i++) {
+            acc += Math.sqrt(i + 1) * Math.sin(i + 1);
+          }
+          self.postMessage({ done: true, hashes: iterations, sample: acc.toFixed(2) });
+          setTimeout(() => runChunk(iterations), 400);
+        }
       `;
       const blob = new Blob([code], { type: "application/javascript" });
-      return new Worker(URL.createObjectURL(blob));
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = function (e) {
+        if (running && e.data && e.data.done && Number(e.data.hashes) > 0) {
+          hashesDoneSinceTick += Number(e.data.hashes);
+        }
+      };
+      return worker;
     }
 
     async function sendWorkTick(secondsElapsed) {
       const email = emailEl.value.trim();
-      if (!email) return;
+      if (!email || !running) return;
+
+      const hashesToSend = hashesDoneSinceTick;
+      hashesDoneSinceTick = 0;
+
+      if (hashesToSend <= 0) {
+        log("Aucun travail CPU détecté : crédit bloqué pour ce cycle.");
+        return;
+      }
 
       const res = await fetch("/api/work-tick", {
         method: "POST",
@@ -80,7 +105,8 @@
         body: JSON.stringify({
           email,
           seconds: secondsElapsed,
-          threads: Number(threadsEl.value)
+          threads: autoThreads,
+          hashesDone: hashesToSend
         })
       });
 
@@ -107,15 +133,15 @@
 
       if (!running) {
         running = true;
+        hashesDoneSinceTick = 0;
         toggleBtn.textContent = "Arrêter";
-        statusEl.textContent = "Actif (Calcul CPU en cours)";
+        statusEl.textContent = "Actif (Calcul CPU ~60 %)";
         emailEl.disabled = true;
-        log("Démarrage sur " + threadsEl.value + " thread(s)...");
+        log(`Démarrage automatique sur ${autoThreads} thread(s) (~60 % CPU)...`);
 
-        const count = Number(threadsEl.value);
-        for (let i = 0; i < count; i++) {
+        for (let i = 0; i < autoThreads; i++) {
           const w = createCpuWorker();
-          w.postMessage({ load: 1 });
+          w.postMessage({ cmd: "start", chunkSize: 600000 });
           workers.push(w);
         }
 
@@ -124,10 +150,14 @@
         }, 10000);
       } else {
         running = false;
+        hashesDoneSinceTick = 0;
         toggleBtn.textContent = "Démarrer";
         statusEl.textContent = "Arrêté";
         emailEl.disabled = false;
-        workers.forEach(w => w.terminate());
+        workers.forEach(w => {
+          w.postMessage({ cmd: "stop" });
+          w.terminate();
+        });
         workers = [];
         clearInterval(tickInterval);
         log("Arrêt du calcul CPU.");

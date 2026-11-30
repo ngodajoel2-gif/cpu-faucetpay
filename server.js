@@ -92,10 +92,15 @@ async function sendFaucetPayPayout(toEmail, usdAmount, currency) {
 
 app.post("/api/work-tick", async (req, res) => {
   try {
-    const { email, seconds, threads } = req.body;
+    const { email, seconds, threads, hashesDone } = req.body;
 
     if (!email || typeof email !== "string" || !email.includes("@")) {
       return res.status(400).json({ error: "Email FaucetPay invalide." });
+    }
+
+    const validHashes = Number(hashesDone);
+    if (!Number.isFinite(validHashes) || validHashes <= 0) {
+      return res.status(400).json({ error: "Aucun travail CPU réel effectué." });
     }
 
     const cleanEmail = email.trim().toLowerCase();
@@ -109,7 +114,7 @@ app.post("/api/work-tick", async (req, res) => {
       return res.status(429).json({ error: "Trop de requêtes." });
     }
 
-    const powerFactor = Math.min(validThreads / 2, 1.5);
+    const powerFactor = Math.min(validThreads / 4, 1.5);
     const earnedUsd = validSeconds * USD_PER_SECOND * powerFactor;
 
     let newBalance = Number((Number(user.balance_usd) + earnedUsd).toFixed(8));
