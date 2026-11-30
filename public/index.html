@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>CPU Earn — FaucetPay Auto</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; }
+    .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 16px; }
+    button { padding: 10px 16px; cursor: pointer; font-size: 15px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 140px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h2>Partage CPU &rarr; FaucetPay (Auto à 0.002 $)</h2>
+
+  <label>Email FaucetPay :</label><br />
+  <input id="email" type="email" placeholder="ton-email@exemple.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
+
+  <label>Puissance CPU (Threads) : <span id="threadsVal">2</span></label><br />
+  <input id="threads" type="range" min="1" max="8" value="2" style="width:100%;" />
+
+  <div class="box">
+    <p>Statut : <strong id="status">Arrêté</strong></p>
+    <p>Solde actuel : <strong id="balance">0.000000 $</strong> / 0.002000 $</p>
+    <p>Total payé FaucetPay : <strong id="paid">0.000000 $</strong></p>
+    <button id="toggleBtn">Démarrer</button>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <script>
+    let running = false;
+    let workers = [];
+    let tickInterval = null;
+
+    const emailEl = document.getElementById("email");
+    const threadsEl = document.getElementById("threads");
+    const threadsValEl = document.getElementById("threadsVal");
+    const statusEl = document.getElementById("status");
+    const balanceEl = document.getElementById("balance");
+    const paidEl = document.getElementById("paid");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const logEl = document.getElementById("log");
+
+    function log(msg) {
+      const time = new Date().toLocaleTimeString();
+      logEl.innerHTML += `<div>[${time}] ${msg}</div>`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    threadsEl.addEventListener("input", () => {
+      threadsValEl.textContent = threadsEl.value;
+    });
+
+    function createCpuWorker() {
+      const code = `
+        self.onmessage = function(e) {
+          const load = e.data.load || 1;
+          setInterval(() => {
+            let x = 0;
+            const iterations = 1500000 * load;
+            for (let i = 0; i < iterations; i++) {
+              x += Math.sqrt(i) * Math.sin(i);
+            }
+            self.postMessage({ done: true, hashSample: x.toFixed(2) });
+          }, 1000);
+        };
+      `;
+      const blob = new Blob([code], { type: "application/javascript" });
+      return new Worker(URL.createObjectURL(blob));
+    }
+
+    async function sendWorkTick(secondsElapsed) {
+      const email = emailEl.value.trim();
+      if (!email) return;
+
+      const res = await fetch("/api/work-tick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email,
+          seconds: secondsElapsed,
+          threads: Number(threadsEl.value)
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        log("Erreur : " + (data.error || "Requête refusée"));
+        return;
+      }
+
+      balanceEl.textContent = Number(data.balance).toFixed(6) + " $";
+      paidEl.textContent = Number(data.totalPaid).toFixed(6) + " $";
+
+      if (data.payoutSent) {
+        log(`PAIEMENT AUTO ENVOYÉ : ${data.payoutAmount} $ en ${data.currency} -> ${email} (TX: ${data.txId})`);
+      }
+    }
+
+    toggleBtn.addEventListener("click", () => {
+      const email = emailEl.value.trim();
+      if (!email) {
+        alert("Entre ton adresse email FaucetPay.");
+        return;
+      }
+
+      if (!running) {
+        running = true;
+        toggleBtn.textContent = "Arrêter";
+        statusEl.textContent = "Actif (Calcul CPU en cours)";
+        emailEl.disabled = true;
+        log("Démarrage sur " + threadsEl.value + " thread(s)...");
+
+        const count = Number(threadsEl.value);
+        for (let i = 0; i < count; i++) {
+          const w = createCpuWorker();
+          w.postMessage({ load: 1 });
+          workers.push(w);
+        }
+
+        tickInterval = setInterval(() => {
+          sendWorkTick(10);
+        }, 10000);
+      } else {
+        running = false;
+        toggleBtn.textContent = "Démarrer";
+        statusEl.textContent = "Arrêté";
+        emailEl.disabled = false;
+        workers.forEach(w => w.terminate());
+        workers = [];
+        clearInterval(tickInterval);
+        log("Arrêt du calcul CPU.");
+      }
+    });
+  </script>
+</body>
+</html>
