@@ -3,6 +3,11 @@ const express = require("express");
 const path = require("path");
 const { Pool } = require("pg");
 
+if (!process.env.DATABASE_URL) {
+  console.error("DATABASE_URL manquante dans les variables d'environnement.");
+  process.exit(1);
+}
+
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
@@ -166,7 +171,7 @@ app.post("/api/work-tick", async (req, res) => {
 
 initDb()
   .then(() => {
-    app.listen(PORT, () => {
+    app.listen(PORT, "0.0.0.0", () => {
       console.log(`Serveur lancé sur le port ${PORT}`);
     });
   })
