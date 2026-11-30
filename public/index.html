@@ -7,7 +7,7 @@
     body { font-family: Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; }
     .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 16px; }
     button { padding: 10px 16px; cursor: pointer; font-size: 15px; }
-    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 140px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 150px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
   </style>
 </head>
 <body>
@@ -17,6 +17,7 @@
   <input id="email" type="email" placeholder="ton-email@exemple.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
 
   <p>CPU alloué automatiquement (~60 %) : <strong id="threadsInfo">Calcul...</strong></p>
+  <p>Lien pool (MoneroOcean) : <strong id="poolStatus">Déconnecté</strong></p>
 
   <div class="box">
     <p>Statut : <strong id="status">Arrêté</strong></p>
@@ -32,9 +33,11 @@
     let workers = [];
     let tickInterval = null;
     let hashesDoneSinceTick = 0;
+    let poolSocket = null;
 
     const emailEl = document.getElementById("email");
     const threadsInfoEl = document.getElementById("threadsInfo");
+    const poolStatusEl = document.getElementById("poolStatus");
     const statusEl = document.getElementById("status");
     const balanceEl = document.getElementById("balance");
     const paidEl = document.getElementById("paid");
@@ -54,6 +57,40 @@
       const time = new Date().toLocaleTimeString();
       logEl.innerHTML += `<div>[${time}] ${msg}</div>`;
       logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function connectPoolBridge(email) {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const workerTag = encodeURIComponent(email.split("@")[0] || "user");
+      poolSocket = new WebSocket(`${proto}//${location.host}/ws-pool?worker=${workerTag}`);
+
+      poolSocket.onopen = () => {
+        poolStatusEl.textContent = "Connecté au pont MoneroOcean";
+        log("Connexion au pont MoneroOcean établie.");
+      };
+
+      poolSocket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "stratum") {
+            const parsed = JSON.parse(msg.raw);
+            if (parsed.method === "job") {
+              log("Nouveau job reçu du pool.");
+            } else if (parsed.result && parsed.result.status === "OK") {
+              log("Part (share) acceptée par le pool.");
+            }
+          } else if (msg.type === "pool_error") {
+            poolStatusEl.textContent = "Erreur pool";
+            log("Erreur de liaison Stratum vers le pool.");
+          } else if (msg.type === "pool_closed") {
+            poolStatusEl.textContent = "Déconnecté";
+          }
+        } catch (_) {}
+      };
+
+      poolSocket.onclose = () => {
+        poolStatusEl.textContent = running ? "Reconnexion..." : "Déconnecté";
+      };
     }
 
     function createCpuWorker() {
@@ -138,6 +175,7 @@
         statusEl.textContent = "Actif (Calcul CPU ~60 %)";
         emailEl.disabled = true;
         log(`Démarrage automatique sur ${autoThreads} thread(s) (~60 % CPU)...`);
+        connectPoolBridge(email);
 
         for (let i = 0; i < autoThreads; i++) {
           const w = createCpuWorker();
@@ -153,7 +191,12 @@
         hashesDoneSinceTick = 0;
         toggleBtn.textContent = "Démarrer";
         statusEl.textContent = "Arrêté";
+        poolStatusEl.textContent = "Déconnecté";
         emailEl.disabled = false;
+        if (poolSocket) {
+          poolSocket.close();
+          poolSocket = null;
+        }
         workers.forEach(w => {
           w.postMessage({ cmd: "stop" });
           w.terminate();

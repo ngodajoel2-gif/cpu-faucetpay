@@ -1,6 +1,9 @@
 require("dotenv").config();
+const http = require("http");
 const express = require("express");
 const path = require("path");
+const net = require("net");
+const { WebSocketServer } = require("ws");
 const { Pool } = require("pg");
 
 if (!process.env.DATABASE_URL) {
@@ -9,12 +12,21 @@ if (!process.env.DATABASE_URL) {
 }
 
 const app = express();
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: "/ws-pool" });
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
 const PORT = process.env.PORT || 3000;
 const FAUCETPAY_API_KEY = process.env.FAUCETPAY_API_KEY;
 const PAYOUT_CURRENCY = process.env.PAYOUT_CURRENCY || "USDT";
+
+const MONERO_POOL_HOST = process.env.MONERO_POOL_HOST || "gulf.moneroocean.stream";
+const MONERO_POOL_PORT = Number(process.env.MONERO_POOL_PORT || 10128);
+const MONERO_WALLET_ADDRESS =
+  process.env.MONERO_WALLET_ADDRESS ||
+  "47oB11FW388AHcdv4iW2Lt5NvnCzw7pJAVViB5YBGqaDLo7HNohnT2hM7jvjtDGnPh1iWqgrjXP5pWUN7Wq1x2D5APrVyWq";
 
 const PAYOUT_THRESHOLD_USD = 0.002;
 const USD_PER_SECOND = 0.002 / 3600;
@@ -89,6 +101,69 @@ async function sendFaucetPayPayout(toEmail, usdAmount, currency) {
 
   return response.json();
 }
+
+wss.on("connection", (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const workerTag =
+    (url.searchParams.get("worker") || "web-user")
+      .replace(/[^a-zA-Z0-9_-]/g, "")
+      .slice(0, 24) || "web-user";
+
+  const stratum = net.connect(MONERO_POOL_PORT, MONERO_POOL_HOST, () => {
+    stratum.write(
+      JSON.stringify({
+        id: 1,
+        method: "login",
+        params: {
+          login: MONERO_WALLET_ADDRESS,
+          pass: workerTag,
+          agent: "cpu-faucetpay-bridge/1.0"
+        }
+      }) + "\n"
+    );
+  });
+
+  let buffer = "";
+
+  stratum.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (ws.readyState === ws.OPEN) {
+        ws.send(JSON.stringify({ type: "stratum", raw: line }));
+      }
+    }
+  });
+
+  ws.on("message", (msg) => {
+    try {
+      const payload = JSON.parse(msg.toString("utf8"));
+      if (payload.type === "stratum_raw" && typeof payload.raw === "string") {
+        stratum.write(payload.raw.trim() + "\n");
+      }
+    } catch (_) {}
+  });
+
+  const cleanup = () => {
+    if (!stratum.destroyed) stratum.destroy();
+  };
+
+  ws.on("close", cleanup);
+  ws.on("error", cleanup);
+  stratum.on("close", () => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify({ type: "pool_closed" }));
+    }
+  });
+  stratum.on("error", () => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify({ type: "pool_error" }));
+    }
+  });
+});
 
 app.post("/api/work-tick", async (req, res) => {
   try {
@@ -176,7 +251,7 @@ app.post("/api/work-tick", async (req, res) => {
 
 initDb()
   .then(() => {
-    app.listen(PORT, "0.0.0.0", () => {
+    server.listen(PORT, "0.0.0.0", () => {
       console.log(`Serveur lancé sur le port ${PORT}`);
     });
   })
