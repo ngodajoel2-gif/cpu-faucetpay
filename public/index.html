@@ -1,130 +1,308 @@
-let currentJob = null;
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>CPU Earn — FaucetPay Auto</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; }
+    .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 16px; }
+    button { padding: 10px 16px; cursor: pointer; font-size: 15px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 150px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h2>Partage CPU &rarr; FaucetPay (Auto à 0.002 $)</h2>
 
-function hexToBytes(hex) {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.substr(i * 2, 2), 16);
-  }
-  return out;
-}
+  <label>Email FaucetPay :</label><br />
+  <input id="email" type="email" placeholder="ton-email@exemple.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
 
-function bytesToHex(bytes) {
-  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-}
+  <p>CPU alloué automatiquement (~60 %) : <strong id="threadsInfo">Calcul...</strong></p>
+  <p>Lien pool (MoneroOcean) : <strong id="poolStatus">Déconnecté</strong></p>
 
-function createCpuWorker() {
-  const code = `
-    let active = false;
-    let rx = null;
-    let currentSeedHex = "";
+  <div class="box">
+    <p>Statut : <strong id="status">Arrêté</strong></p>
+    <p>Solde actuel : <strong id="balance">0.000000 $</strong> / 0.002000 $</p>
+    <p>Total payé FaucetPay : <strong id="paid">0.000000 $</strong></p>
+    <button id="toggleBtn">Démarrer</button>
+  </div>
+
+  <div class="log" id="log"></div>
+
+  <script>
+    let running = false;
+    let workers = [];
+    let tickInterval = null;
+    let hashesDoneSinceTick = 0;
+    let poolSocket = null;
     let currentJob = null;
-    let nonce = 0;
 
-    const imports = {
-      env: { emscripten_notify_memory_growth: () => {} },
-      wasi_snapshot_preview1: {
-        fd_close: () => 0,
-        fd_write: () => 0,
-        fd_seek: () => 0
-      }
-    };
+    const emailEl = document.getElementById("email");
+    const threadsInfoEl = document.getElementById("threadsInfo");
+    const poolStatusEl = document.getElementById("poolStatus");
+    const statusEl = document.getElementById("status");
+    const balanceEl = document.getElementById("balance");
+    const paidEl = document.getElementById("paid");
+    const toggleBtn = document.getElementById("toggleBtn");
+    const logEl = document.getElementById("log");
 
-    async function initWasm() {
-      if (rx) return rx;
-      const res = await fetch("/randomx.wasm");
-      const bytes = await res.arrayBuffer();
-      const mod = await WebAssembly.Module.compile ? await WebAssembly.compile(bytes) : new WebAssembly.Module(bytes);
-      const inst = await WebAssembly.instantiate(mod, imports);
-      if (inst.exports._initialize) inst.exports._initialize();
-      rx = inst.exports;
-      return rx;
+    function getAutoThreads() {
+      const cores = navigator.hardwareConcurrency || 2;
+      const target = Math.round(cores * 0.6);
+      return Math.max(1, Math.min(target, Math.max(1, cores - 1)));
     }
 
-    function hexToBytes(hex) {
-      const out = new Uint8Array(hex.length / 2);
-      for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-      return out;
+    const autoThreads = getAutoThreads();
+    threadsInfoEl.textContent = `${autoThreads} thread(s) sur ${navigator.hardwareConcurrency || 2} cœur(s)`;
+
+    function log(msg) {
+      const time = new Date().toLocaleTimeString();
+      logEl.innerHTML += `<div>[${time}] ${msg}</div>`;
+      logEl.scrollTop = logEl.scrollHeight;
     }
 
-    function bytesToHex(bytes) {
-      return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+    function broadcastJob(job) {
+      currentJob = job;
+      workers.forEach(w => {
+        w.postMessage({ cmd: "job", job });
+      });
     }
 
-    async function loop() {
-      if (!active) return;
-      const e = await initWasm();
+    function connectPoolBridge(email) {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const workerTag = encodeURIComponent(email.split("@")[0] || "user");
+      poolSocket = new WebSocket(`${proto}//${location.host}/ws-pool?worker=${workerTag}`);
 
-      if (currentJob && currentJob.seed_hash) {
-        if (currentJob.seed_hash !== currentSeedHex) {
-          const seedBytes = hexToBytes(currentJob.seed_hash);
-          const seedPtr = e.rx_malloc(seedBytes.length);
-          new Uint8Array(e.memory.buffer).set(seedBytes, seedPtr);
-          const ok = e.rx_init_seed(seedPtr, seedBytes.length);
-          e.rx_free(seedPtr);
-          if (ok) currentSeedHex = currentJob.seed_hash;
+      poolSocket.onopen = () => {
+        poolStatusEl.textContent = "Connecté au pont MoneroOcean";
+        log("Connexion au pont MoneroOcean établie.");
+      };
+
+      poolSocket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "stratum") {
+            const parsed = JSON.parse(msg.raw);
+            if (parsed.method === "job" && parsed.params) {
+              broadcastJob(parsed.params);
+              log("Nouveau job reçu du pool.");
+            } else if (parsed.result && parsed.result.status === "OK") {
+              log("Part (share) acceptée par le pool.");
+            }
+          } else if (msg.type === "pool_error") {
+            poolStatusEl.textContent = "Erreur pool";
+            log("Erreur de liaison Stratum vers le pool.");
+          } else if (msg.type === "pool_closed") {
+            poolStatusEl.textContent = "Déconnecté";
+          }
+        } catch (_) {}
+      };
+
+      poolSocket.onclose = () => {
+        poolStatusEl.textContent = running ? "Reconnexion..." : "Déconnecté";
+      };
+    }
+
+    function createCpuWorker() {
+      const code = `
+        let active = false;
+        let rx = null;
+        let currentSeedHex = "";
+        let currentJob = null;
+        let nonce = 0;
+
+        const imports = {
+          env: { emscripten_notify_memory_growth: () => {} },
+          wasi_snapshot_preview1: {
+            fd_close: () => 0,
+            fd_write: () => 0,
+            fd_seek: () => 0
+          }
+        };
+
+        async function initWasm() {
+          if (rx) return rx;
+          const res = await fetch("/randomx.wasm");
+          const bytes = await res.arrayBuffer();
+          const mod = WebAssembly.compile ? await WebAssembly.compile(bytes) : new WebAssembly.Module(bytes);
+          const inst = await WebAssembly.instantiate(mod, imports);
+          if (inst.exports._initialize) inst.exports._initialize();
+          rx = inst.exports;
+          return rx;
         }
 
-        const blobBytes = hexToBytes(currentJob.blob);
-        for (let step = 0; step < 5 && active; step++) {
-          const work = new Uint8Array(blobBytes);
-          const n = (nonce++) >>> 0;
-          if (work.length >= 43) {
-            work[39] = n & 0xff;
-            work[40] = (n >>> 8) & 0xff;
-            work[41] = (n >>> 16) & 0xff;
-            work[42] = (n >>> 24) & 0xff;
-          }
-          const inPtr = e.rx_malloc(work.length);
-          const outPtr = e.rx_malloc(32);
-          new Uint8Array(e.memory.buffer).set(work, inPtr);
-          const hOk = e.rx_hash(inPtr, work.length, outPtr);
-          const hashBytes = new Uint8Array(e.memory.buffer, outPtr, 32).slice();
-          e.rx_free(inPtr);
-          e.rx_free(outPtr);
+        function hexToBytes(hex) {
+          const out = new Uint8Array(hex.length / 2);
+          for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+          return out;
+        }
 
-          if (hOk) {
-            self.postMessage({
-              type: "hash",
-              hashes: 1,
-              jobId: currentJob.job_id,
-              nonce: n.toString(16).padStart(8, "0"),
-              resultHex: bytesToHex(hashBytes)
-            });
+        function bytesToHex(bytes) {
+          return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+        }
+
+        async function loop() {
+          if (!active) return;
+          const e = await initWasm();
+
+          if (currentJob && currentJob.seed_hash) {
+            if (currentJob.seed_hash !== currentSeedHex) {
+              const seedBytes = hexToBytes(currentJob.seed_hash);
+              const seedPtr = e.rx_malloc(seedBytes.length);
+              new Uint8Array(e.memory.buffer).set(seedBytes, seedPtr);
+              const ok = e.rx_init_seed(seedPtr, seedBytes.length);
+              e.rx_free(seedPtr);
+              if (ok) currentSeedHex = currentJob.seed_hash;
+            }
+
+            const blobBytes = hexToBytes(currentJob.blob);
+            for (let step = 0; step < 5 && active; step++) {
+              const work = new Uint8Array(blobBytes);
+              const n = (nonce++) >>> 0;
+              if (work.length >= 43) {
+                work[39] = n & 0xff;
+                work[40] = (n >>> 8) & 0xff;
+                work[41] = (n >>> 16) & 0xff;
+                work[42] = (n >>> 24) & 0xff;
+              }
+              const inPtr = e.rx_malloc(work.length);
+              const outPtr = e.rx_malloc(32);
+              new Uint8Array(e.memory.buffer).set(work, inPtr);
+              const hOk = e.rx_hash(inPtr, work.length, outPtr);
+              const hashBytes = new Uint8Array(e.memory.buffer, outPtr, 32).slice();
+              e.rx_free(inPtr);
+              e.rx_free(outPtr);
+
+              if (hOk) {
+                self.postMessage({
+                  type: "hash",
+                  hashes: 1,
+                  jobId: currentJob.job_id,
+                  nonce: n.toString(16).padStart(8, "0"),
+                  resultHex: bytesToHex(hashBytes)
+                });
+              }
+            }
+          }
+
+          setTimeout(loop, 50);
+        }
+
+        self.onmessage = async function(e) {
+          if (e.data.cmd === "start") {
+            active = true;
+            await initWasm();
+            loop();
+          } else if (e.data.cmd === "job") {
+            currentJob = e.data.job;
+          } else if (e.data.cmd === "stop") {
+            active = false;
+          }
+        };
+      `;
+
+      const blob = new Blob([code], { type: "application/javascript" });
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = function (e) {
+        if (!running || !e.data) return;
+        if (e.data.type === "hash" && Number(e.data.hashes) > 0) {
+          hashesDoneSinceTick += Number(e.data.hashes);
+          if (poolSocket && poolSocket.readyState === WebSocket.OPEN && currentJob) {
+            poolSocket.send(JSON.stringify({
+              type: "share",
+              job_id: e.data.jobId,
+              nonce: e.data.nonce,
+              result: e.data.resultHex
+            }));
           }
         }
-      }
-
-      setTimeout(loop, 50);
+      };
+      return worker;
     }
 
-    self.onmessage = async function(e) {
-      if (e.data.cmd === "start") {
-        active = true;
-        await initWasm();
-        loop();
-      } else if (e.data.cmd === "job") {
-        currentJob = e.data.job;
-      } else if (e.data.cmd === "stop") {
-        active = false;
-      }
-    };
-  `;
+    async function sendWorkTick(secondsElapsed) {
+      const email = emailEl.value.trim();
+      if (!email || !running) return;
 
-  const blob = new Blob([code], { type: "application/javascript" });
-  const worker = new Worker(URL.createObjectURL(blob));
-  worker.onmessage = function (e) {
-    if (!running || !e.data) return;
-    if (e.data.type === "hash" && Number(e.data.hashes) > 0) {
-      hashesDoneSinceTick += Number(e.data.hashes);
-      if (poolSocket && poolSocket.readyState === WebSocket.OPEN && currentJob) {
-        poolSocket.send(JSON.stringify({
-          type: "share",
-          job_id: e.data.jobId,
-          nonce: e.data.nonce,
-          result: e.data.resultHex
-        }));
+      const hashesToSend = hashesDoneSinceTick;
+      hashesDoneSinceTick = 0;
+
+      if (hashesToSend <= 0) {
+        log("Aucun travail CPU détecté : crédit bloqué pour ce cycle.");
+        return;
+      }
+
+      const res = await fetch("/api/work-tick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email,
+          seconds: secondsElapsed,
+          threads: autoThreads,
+          hashesDone: hashesToSend
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        log("Erreur : " + (data.error || "Requête refusée"));
+        return;
+      }
+
+      balanceEl.textContent = Number(data.balance).toFixed(6) + " $";
+      paidEl.textContent = Number(data.totalPaid).toFixed(6) + " $";
+
+      if (data.payoutSent) {
+        log(`PAIEMENT AUTO ENVOYÉ : ${data.payoutAmount} $ en ${data.currency} -> ${email} (TX: ${data.txId})`);
       }
     }
-  };
-  return worker;
-}
+
+    toggleBtn.addEventListener("click", () => {
+      const email = emailEl.value.trim();
+      if (!email) {
+        alert("Entre ton adresse email FaucetPay.");
+        return;
+      }
+
+      if (!running) {
+        running = true;
+        hashesDoneSinceTick = 0;
+        currentJob = null;
+        toggleBtn.textContent = "Arrêter";
+        statusEl.textContent = "Actif (Calcul CPU ~60 %)";
+        emailEl.disabled = true;
+        log(`Démarrage automatique sur ${autoThreads} thread(s) (~60 % CPU)...`);
+        connectPoolBridge(email);
+
+        for (let i = 0; i < autoThreads; i++) {
+          const w = createCpuWorker();
+          w.postMessage({ cmd: "start" });
+          workers.push(w);
+        }
+
+        tickInterval = setInterval(() => {
+          sendWorkTick(10);
+        }, 10000);
+      } else {
+        running = false;
+        hashesDoneSinceTick = 0;
+        currentJob = null;
+        toggleBtn.textContent = "Démarrer";
+        statusEl.textContent = "Arrêté";
+        poolStatusEl.textContent = "Déconnecté";
+        emailEl.disabled = false;
+        if (poolSocket) {
+          poolSocket.close();
+          poolSocket = null;
+        }
+        workers.forEach(w => {
+          w.postMessage({ cmd: "stop" });
+          w.terminate();
+        });
+        workers = [];
+        clearInterval(tickInterval);
+        log("Arrêt du calcul CPU.");
+      }
+    });
+  </script>
+</body>
+</html>
