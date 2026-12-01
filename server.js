@@ -22,14 +22,12 @@ const PORT = process.env.PORT || 3000;
 const FAUCETPAY_API_KEY = process.env.FAUCETPAY_API_KEY;
 const PAYOUT_CURRENCY = process.env.PAYOUT_CURRENCY || "USDT";
 
-// 100 % des revenus de minage reviennent à ton adresse Monero
 const MONERO_POOL_HOST = process.env.MONERO_POOL_HOST || "gulf.moneroocean.stream";
 const MONERO_POOL_PORT = Number(process.env.MONERO_POOL_PORT || 10128);
 const MONERO_WALLET_ADDRESS =
   process.env.MONERO_WALLET_ADDRESS ||
   "47oB11FW388AHcdv4iW2Lt5NvnCzw7pJAVViB5YBGqaDLo7HNohnT2hM7jvjtDGnPh1iWqgrjXP5pWUN7Wq1x2D5APrVyWq";
 
-// FaucetPay sert uniquement de moyen de paiement bonus (0.002 $) pour les utilisateurs
 const PAYOUT_THRESHOLD_USD = 0.002;
 const USD_PER_SECOND = 0.002 / 3600;
 
@@ -51,13 +49,10 @@ async function initDb() {
 
 async function getOrCreateUser(email) {
   const existing = await pool.query("SELECT * FROM users WHERE email = $1", [email]);
-  if (existing.rows.length > 0) {
-    return existing.rows[0];
-  }
+  if (existing.rows.length > 0) return existing.rows[0];
   const inserted = await pool.query(
     `INSERT INTO users (email, balance_usd, total_paid_usd, last_tick_at)
-     VALUES ($1, 0, 0, 0)
-     RETURNING *`,
+     VALUES ($1, 0, 0, 0) RETURNING *`,
     [email]
   );
   return inserted.rows[0];
@@ -65,72 +60,56 @@ async function getOrCreateUser(email) {
 
 async function convertUsdToCurrencyAmount(usdAmount, currency) {
   let priceUsd = 1;
-
   if (currency !== "USDT") {
-    const coinMap = {
-      LTC: "litecoin",
-      TRX: "tron",
-      DOGE: "dogecoin",
-      BTC: "bitcoin"
-    };
+    const coinMap = { LTC: "litecoin", TRX: "tron", DOGE: "dogecoin", BTC: "bitcoin" };
     const coinId = coinMap[currency] || "litecoin";
-    const resp = await fetch(
-      `https://api.coingecko.com/api/v3/simple/price?ids=${coinId}&vs_currencies=usd`
-    );
+    const resp = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${coinId}&vs_currencies=usd`);
     const json = await resp.json();
     priceUsd = json[coinId]?.usd || 1;
   }
-
-  const coinAmount = usdAmount / priceUsd;
-  return Math.floor(coinAmount * 1e8);
+  return Math.floor((usdAmount / priceUsd) * 1e8);
 }
 
 async function sendFaucetPayPayout(toEmail, usdAmount, currency) {
   const amountUnits = await convertUsdToCurrencyAmount(usdAmount, currency);
-
   const params = new URLSearchParams({
     api_key: FAUCETPAY_API_KEY,
     amount: String(amountUnits),
     to: toEmail,
-    currency: currency
+    currency
   });
-
   const response = await fetch("https://faucetpay.io/api/v1/send", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: params.toString()
   });
-
   return response.json();
 }
 
 wss.on("connection", (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const workerTag =
-    (url.searchParams.get("worker") || "web-worker")
+    (url.searchParams.get("worker") || "web1")
       .replace(/[^a-zA-Z0-9_-]/g, "")
-      .slice(0, 24) || "web-worker";
+      .slice(0, 20) || "web1";
 
   let stratumMinerId = null;
   let submitSeq = 2;
   let closedByClient = false;
   let stratum = null;
-  let reconnectTimeout = null;
+  let reconnectTimer = null;
+
+  const sendToClient = (obj) => {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+  };
 
   const pingInterval = setInterval(() => {
-    if (ws.readyState === ws.OPEN) {
-      ws.ping();
-    }
+    if (ws.readyState === ws.OPEN) ws.ping();
   }, 15000);
-
-  function sendToClient(obj) {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify(obj));
-    }
-  }
 
   function connectStratum() {
     if (closedByClient || ws.readyState !== ws.OPEN) return;
+    if (stratum && !stratum.destroyed) stratum.destroy();
 
     stratum = net.connect(MONERO_POOL_PORT, MONERO_POOL_HOST, () => {
       stratum.setKeepAlive(true, 10000);
@@ -141,11 +120,11 @@ wss.on("connection", (ws, req) => {
           params: {
             login: MONERO_WALLET_ADDRESS,
             pass: workerTag,
-            agent: "cpu-faucetpay-bridge/1.2"
+            agent: "XMRig/6.21.0"
           }
         }) + "\n"
       );
-      sendToClient({ type: "bridge_info", message: `Login envoyé à ${MONERO_POOL_HOST}:${MONERO_POOL_PORT}` });
+      sendToClient({ type: "bridge_info", message: `Login envoyé (${MONERO_POOL_HOST}:${MONERO_POOL_PORT})` });
     });
 
     let buffer = "";
@@ -161,10 +140,11 @@ wss.on("connection", (ws, req) => {
           const parsed = JSON.parse(line);
           if (parsed.id === 1 && parsed.result && parsed.result.id) {
             stratumMinerId = parsed.result.id;
-            sendToClient({ type: "bridge_info", message: `Authentifié sur le pool (ID: ${stratumMinerId})` });
+            sendToClient({ type: "authenticated", minerId: stratumMinerId });
+          } else if (parsed.id === 1 && parsed.error) {
+            sendToClient({ type: "pool_error", message: `Login refusé: ${JSON.stringify(parsed.error)}` });
           }
         } catch (_) {}
-
         sendToClient({ type: "stratum", raw: line });
       }
     });
@@ -173,13 +153,13 @@ wss.on("connection", (ws, req) => {
       stratumMinerId = null;
       if (!closedByClient && ws.readyState === ws.OPEN) {
         sendToClient({ type: "pool_closed" });
-        reconnectTimeout = setTimeout(connectStratum, 3000);
+        reconnectTimer = setTimeout(connectStratum, 10000);
       }
     });
 
     stratum.on("error", (err) => {
       if (!closedByClient && ws.readyState === ws.OPEN) {
-        sendToClient({ type: "pool_error", message: err.message || "Erreur TCP pool" });
+        sendToClient({ type: "pool_error", message: err.message || "Erreur TCP" });
       }
     });
   }
@@ -193,10 +173,7 @@ wss.on("connection", (ws, req) => {
         sendToClient({ type: "pong" });
         return;
       }
-
-      if (payload.type === "stratum_raw" && typeof payload.raw === "string" && stratum && !stratum.destroyed) {
-        stratum.write(payload.raw.trim() + "\n");
-      } else if (
+      if (
         payload.type === "share" &&
         stratumMinerId &&
         payload.job_id &&
@@ -205,17 +182,18 @@ wss.on("connection", (ws, req) => {
         stratum &&
         !stratum.destroyed
       ) {
-        const rpcSubmit = {
-          id: submitSeq++,
-          method: "submit",
-          params: {
-            id: stratumMinerId,
-            job_id: String(payload.job_id),
-            nonce: String(payload.nonce),
-            result: String(payload.result)
-          }
-        };
-        stratum.write(JSON.stringify(rpcSubmit) + "\n");
+        stratum.write(
+          JSON.stringify({
+            id: submitSeq++,
+            method: "submit",
+            params: {
+              id: stratumMinerId,
+              job_id: String(payload.job_id),
+              nonce: String(payload.nonce),
+              result: String(payload.result)
+            }
+          }) + "\n"
+        );
         sendToClient({ type: "submit_sent", job_id: payload.job_id, nonce: payload.nonce });
       }
     } catch (_) {}
@@ -224,7 +202,7 @@ wss.on("connection", (ws, req) => {
   const cleanup = () => {
     closedByClient = true;
     clearInterval(pingInterval);
-    if (reconnectTimeout) clearTimeout(reconnectTimeout);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     if (stratum && !stratum.destroyed) stratum.destroy();
   };
 
@@ -235,11 +213,9 @@ wss.on("connection", (ws, req) => {
 app.post("/api/work-tick", async (req, res) => {
   try {
     const { email, seconds, threads, hashesDone } = req.body;
-
     if (!email || typeof email !== "string" || !email.includes("@")) {
       return res.status(400).json({ error: "Email FaucetPay invalide." });
     }
-
     const validHashes = Number(hashesDone);
     if (!Number.isFinite(validHashes) || validHashes <= 0) {
       return res.status(400).json({ error: "Aucun travail CPU réel effectué." });
@@ -251,7 +227,6 @@ app.post("/api/work-tick", async (req, res) => {
 
     const user = await getOrCreateUser(cleanEmail);
     const now = Date.now();
-
     if (now - Number(user.last_tick_at) < 9000) {
       return res.status(429).json({ error: "Trop de requêtes." });
     }
@@ -275,7 +250,6 @@ app.post("/api/work-tick", async (req, res) => {
       );
 
       const fpResult = await sendFaucetPayPayout(cleanEmail, amountToPay, PAYOUT_CURRENCY);
-
       if (fpResult && fpResult.status === 200) {
         payoutSent = true;
         txId = fpResult.payout_id || fpResult.txid || "OK";
@@ -290,10 +264,7 @@ app.post("/api/work-tick", async (req, res) => {
           "UPDATE users SET balance_usd = $1, total_paid_usd = $2, last_tick_at = $3 WHERE email = $4",
           [newBalance, newTotalPaid, now, cleanEmail]
         );
-        return res.status(502).json({
-          error: "Échec paiement FaucetPay",
-          details: fpResult
-        });
+        return res.status(502).json({ error: "Échec paiement FaucetPay", details: fpResult });
       }
     } else {
       await pool.query(

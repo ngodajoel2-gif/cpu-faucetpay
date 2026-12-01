@@ -2,27 +2,26 @@
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
-  <title>CPU Earn — FaucetPay Auto</title>
+  <title>CPU Miner — MoneroOcean</title>
   <style>
-    body { font-family: Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; }
+    body { font-family: Arial, sans-serif; max-width: 540px; margin: 40px auto; padding: 20px; }
     .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 16px; }
     button { padding: 10px 16px; cursor: pointer; font-size: 15px; }
-    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 175px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 180px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
   </style>
 </head>
 <body>
-  <h2>Partage CPU &rarr; Bonus FaucetPay (0.002 $)</h2>
+  <h2>Minage Monero (100 % Wallet Perso)</h2>
 
-  <label>Email FaucetPay (cadeau utilisateur) :</label><br />
-  <input id="email" type="email" value="ngodajoel2@gmail.com" placeholder="ton-email@exemple.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
+  <label>Email bonus FaucetPay (optionnel pour le test) :</label><br />
+  <input id="email" type="email" value="ngodajoel2@gmail.com" style="width:100%; padding:8px; margin:6px 0 14px;" />
 
-  <p>CPU alloué automatiquement (~60 %) : <strong id="threadsInfo">Calcul...</strong></p>
-  <p>Lien pool (MoneroOcean — 100 % wallet perso) : <strong id="poolStatus">Déconnecté</strong></p>
+  <p>CPU alloué (~60 %) : <strong id="threadsInfo">Calcul...</strong></p>
+  <p>Lien pool : <strong id="poolStatus">Déconnecté</strong></p>
 
   <div class="box">
-    <p>Statut : <strong id="status">Arrêté</strong></p>
-    <p>Bonus actuel : <strong id="balance">0.000000 $</strong> / 0.002000 $</p>
-    <p>Total bonus payé FaucetPay : <strong id="paid">0.000000 $</strong></p>
+    <p>Statut CPU : <strong id="status">Arrêté</strong></p>
+    <p>Bonus FaucetPay : <strong id="balance">0.000000 $</strong> / 0.002000 $</p>
     <button id="toggleBtn">Démarrer</button>
   </div>
 
@@ -47,14 +46,12 @@
     const poolStatusEl = document.getElementById("poolStatus");
     const statusEl = document.getElementById("status");
     const balanceEl = document.getElementById("balance");
-    const paidEl = document.getElementById("paid");
     const toggleBtn = document.getElementById("toggleBtn");
     const logEl = document.getElementById("log");
 
     function getAutoThreads() {
       const cores = navigator.hardwareConcurrency || 2;
-      const target = Math.round(cores * 0.6);
-      return Math.max(1, Math.min(target, Math.max(1, cores - 1)));
+      return Math.max(1, Math.min(Math.round(cores * 0.6), Math.max(1, cores - 1)));
     }
 
     const autoThreads = getAutoThreads();
@@ -68,32 +65,24 @@
 
     function broadcastJob(job) {
       currentJob = job;
-      workers.forEach(w => {
-        w.postMessage({ cmd: "job", job });
-      });
+      workers.forEach((w) => w.postMessage({ cmd: "job", job }));
     }
 
     function connectPoolBridge(email) {
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (wsKeepAliveTimer) {
-        clearInterval(wsKeepAliveTimer);
-        wsKeepAliveTimer = null;
-      }
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
       if (poolSocket && (poolSocket.readyState === WebSocket.OPEN || poolSocket.readyState === WebSocket.CONNECTING)) {
         return;
       }
 
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const workerTag = encodeURIComponent(email.split("@")[0] || "web-worker");
+      const workerTag = encodeURIComponent((email.split("@")[0] || "web1").slice(0, 16));
       poolStatusEl.textContent = "Connexion...";
       poolSocket = new WebSocket(`${proto}//${location.host}/ws-pool?worker=${workerTag}`);
 
       poolSocket.onopen = () => {
         poolStatusEl.textContent = `Connecté (${POOL_HOST}:${POOL_PORT})`;
-        log(`Pont actif vers ${POOL_HOST}:${POOL_PORT} -> Wallet ${MONERO_WALLET.slice(0, 10)}...`);
+        log(`WS connecté -> Wallet ${MONERO_WALLET.slice(0, 10)}...`);
         wsKeepAliveTimer = setInterval(() => {
           if (poolSocket && poolSocket.readyState === WebSocket.OPEN) {
             poolSocket.send(JSON.stringify({ type: "ping" }));
@@ -106,47 +95,40 @@
           const msg = JSON.parse(event.data);
           if (msg.type === "bridge_info") {
             log(msg.message);
+          } else if (msg.type === "authenticated") {
+            poolStatusEl.textContent = `Authentifié (${POOL_HOST}:${POOL_PORT})`;
+            log(`Session pool active (ID: ${msg.minerId})`);
           } else if (msg.type === "submit_sent") {
-            log(`Soumission envoyée au pool (job ${msg.job_id}, nonce ${msg.nonce}).`);
+            log(`Share envoyé (job ${msg.job_id}, nonce ${msg.nonce})`);
           } else if (msg.type === "stratum") {
             const parsed = JSON.parse(msg.raw);
             if (parsed.method === "job" && parsed.params) {
               broadcastJob(parsed.params);
               log("Nouveau job reçu du pool.");
             } else if (parsed.result && parsed.result.status === "OK") {
-              log("Part (share) acceptée par le pool.");
+              log("Part acceptée par MoneroOcean.");
             } else if (parsed.error) {
-              log("Réponse pool : " + (parsed.error.message || JSON.stringify(parsed.error)));
+              log("Pool error : " + (parsed.error.message || JSON.stringify(parsed.error)));
             }
           } else if (msg.type === "pool_error") {
-            poolStatusEl.textContent = "Erreur pool (reconnexion...)";
-            log("Erreur liaison pool : " + (msg.message || "reconnexion..."));
+            poolStatusEl.textContent = "Erreur pool (attente 10s)";
+            log(msg.message || "Erreur liaison pool");
           } else if (msg.type === "pool_closed") {
-            poolStatusEl.textContent = running ? "Reconnexion..." : "Déconnecté";
+            poolStatusEl.textContent = running ? "Reconnexion dans 10s..." : "Déconnecté";
           }
         } catch (_) {}
       };
 
       poolSocket.onclose = () => {
         poolSocket = null;
-        if (wsKeepAliveTimer) {
-          clearInterval(wsKeepAliveTimer);
-          wsKeepAliveTimer = null;
-        }
+        if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
         if (running) {
-          poolStatusEl.textContent = "Reconnexion dans 3s...";
-          log("Lien pool fermé, reconnexion dans 3s...");
+          poolStatusEl.textContent = "Reconnexion dans 10s...";
           reconnectTimer = setTimeout(() => {
             if (running) connectPoolBridge(email);
-          }, 3000);
+          }, 10000);
         } else {
           poolStatusEl.textContent = "Déconnecté";
-        }
-      };
-
-      poolSocket.onerror = () => {
-        if (running) {
-          poolStatusEl.textContent = "Reconnexion...";
         }
       };
     }
@@ -161,11 +143,7 @@
 
         const imports = {
           env: { emscripten_notify_memory_growth: () => {} },
-          wasi_snapshot_preview1: {
-            fd_close: () => 0,
-            fd_write: () => 0,
-            fd_seek: () => 0
-          }
+          wasi_snapshot_preview1: { fd_close: () => 0, fd_write: () => 0, fd_seek: () => 0 }
         };
 
         async function initWasm(wasmUrl) {
@@ -193,7 +171,6 @@
           if (!active) return;
           try {
             const e = await initWasm(wasmUrl);
-
             if (currentJob && currentJob.seed_hash && currentJob.blob) {
               if (currentJob.seed_hash !== currentSeedHex) {
                 const seedBytes = hexToBytes(currentJob.seed_hash);
@@ -236,10 +213,7 @@
           } catch (err) {
             self.postMessage({ type: "worker_error", error: String(err) });
           }
-
-          if (active) {
-            setTimeout(() => loop(wasmUrl), 50);
-          }
+          if (active) setTimeout(() => loop(wasmUrl), 50);
         }
 
         self.onmessage = async function(e) {
@@ -249,6 +223,7 @@
             loop(e.data.wasmUrl);
           } else if (e.data.cmd === "job") {
             currentJob = e.data.job;
+            if (active && rx) loop;
           } else if (e.data.cmd === "stop") {
             active = false;
           }
@@ -270,7 +245,7 @@
             }));
           }
         } else if (e.data.type === "worker_error") {
-          log("Erreur worker : " + e.data.error);
+          log("Worker error : " + e.data.error);
         }
       };
       return worker;
@@ -279,55 +254,35 @@
     async function sendWorkTick(secondsElapsed) {
       const email = emailEl.value.trim();
       if (!email || !running) return;
-
       const hashesToSend = hashesDoneSinceTick;
       hashesDoneSinceTick = 0;
+      if (hashesToSend <= 0) return;
 
-      if (hashesToSend <= 0) {
-        log("Aucun travail CPU détecté : bonus bloqué pour ce cycle.");
-        return;
-      }
-
-      const res = await fetch("/api/work-tick", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email,
-          seconds: secondsElapsed,
-          threads: autoThreads,
-          hashesDone: hashesToSend
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        log("Erreur : " + (data.error || "Requête refusée"));
-        return;
-      }
-
-      balanceEl.textContent = Number(data.balance).toFixed(6) + " $";
-      paidEl.textContent = Number(data.totalPaid).toFixed(6) + " $";
-
-      if (data.payoutSent) {
-        log(`BONUS ENVOYÉ : ${data.payoutAmount} $ en ${data.currency} -> ${email} (TX: ${data.txId})`);
-      }
+      try {
+        const res = await fetch("/api/work-tick", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, seconds: secondsElapsed, threads: autoThreads, hashesDone: hashesToSend })
+        });
+        const data = await res.json();
+        if (res.ok && data.balance !== undefined) {
+          balanceEl.textContent = Number(data.balance).toFixed(6) + " $";
+        }
+      } catch (_) {}
     }
 
     toggleBtn.addEventListener("click", () => {
       const email = emailEl.value.trim();
-      if (!email) {
-        alert("Entre ton adresse email FaucetPay.");
-        return;
-      }
+      if (!email) return alert("Entre un email.");
 
       if (!running) {
         running = true;
         hashesDoneSinceTick = 0;
         currentJob = null;
         toggleBtn.textContent = "Arrêter";
-        statusEl.textContent = "Actif (Calcul CPU ~60 %)";
+        statusEl.textContent = "Actif (~60 % CPU)";
         emailEl.disabled = true;
-        log(`Démarrage sur ${autoThreads} thread(s) (~60 % CPU)...`);
+        log(`Démarrage sur ${autoThreads} thread(s)...`);
         connectPoolBridge(email);
 
         const wasmUrl = `${location.origin}/randomx.wasm`;
@@ -337,36 +292,24 @@
           workers.push(w);
         }
 
-        tickInterval = setInterval(() => {
-          sendWorkTick(12);
-        }, 12000);
+        tickInterval = setInterval(() => sendWorkTick(12), 12000);
       } else {
         running = false;
-        hashesDoneSinceTick = 0;
         currentJob = null;
         toggleBtn.textContent = "Démarrer";
         statusEl.textContent = "Arrêté";
         poolStatusEl.textContent = "Déconnecté";
         emailEl.disabled = false;
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        if (wsKeepAliveTimer) {
-          clearInterval(wsKeepAliveTimer);
-          wsKeepAliveTimer = null;
-        }
-        if (poolSocket) {
-          poolSocket.close();
-          poolSocket = null;
-        }
-        workers.forEach(w => {
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
+        if (poolSocket) poolSocket.close();
+        workers.forEach((w) => {
           w.postMessage({ cmd: "stop" });
           w.terminate();
         });
         workers = [];
         clearInterval(tickInterval);
-        log("Arrêt du calcul CPU.");
+        log("Arrêté.");
       }
     });
   </script>
