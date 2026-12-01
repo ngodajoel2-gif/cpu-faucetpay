@@ -6,7 +6,7 @@
   <style>
     body { font-family: Arial, sans-serif; max-width: 480px; margin: 40px auto; padding: 16px; }
     .box { border: 1px solid #ddd; border-radius: 8px; padding: 14px; }
-    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 170px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 180px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
   </style>
 </head>
 <body>
@@ -25,10 +25,10 @@
     const hashrateInfoEl = document.getElementById("hashrateInfo");
     const logEl = document.getElementById("log");
 
-    // Plafond strict à 4 threads max pour protéger la RAM des navigateurs
+    // Plafond à 2 threads max lorsque chaque worker demande jusqu'à ~2 Go de mémoire WASM
     const cores = navigator.hardwareConcurrency || 2;
-    const threadCount = Math.max(1, Math.min(cores - 1, 4));
-    threadsInfoEl.textContent = `${threadCount} / ${cores} cœur(s) (mode RAM protégée)`;
+    const threadCount = Math.max(1, Math.min(cores - 1, 2));
+    threadsInfoEl.textContent = `${threadCount} / ${cores} cœur(s) (cible 2 Go RAM / worker)`;
 
     let workers = [];
     let poolSocket = null;
@@ -100,6 +100,49 @@
           wasi_snapshot_preview1: { fd_close: () => 0, fd_write: () => 0, fd_seek: () => 0 }
         };
 
+        function ensureWasmMemory2GB(exports) {
+          if (!exports || !exports.memory) {
+            return { ok: false, mb: 0, reason: "Pas de mémoire WASM exportée" };
+          }
+
+          const targetBytes = 2048 * 1024 * 1024; // 2 Go = 2048 Mo
+          const pageSize = 65536; // 1 page WASM = 64 Ko
+          let currentBytes = exports.memory.buffer.byteLength;
+
+          if (currentBytes < targetBytes && typeof exports.memory.grow === "function") {
+            const neededPages = Math.ceil((targetBytes - currentBytes) / pageSize);
+
+            try {
+              exports.memory.grow(neededPages);
+              currentBytes = exports.memory.buffer.byteLength;
+            } catch (_) {
+              const chunkPages = 4096; // paliers de 256 Mo
+              while (exports.memory.buffer.byteLength < targetBytes) {
+                const remainingPages = Math.ceil(
+                  (targetBytes - exports.memory.buffer.byteLength) / pageSize
+                );
+                const stepPages = Math.min(chunkPages, remainingPages);
+                try {
+                  exports.memory.grow(stepPages);
+                } catch (err) {
+                  return {
+                    ok: false,
+                    mb: Math.round(exports.memory.buffer.byteLength / (1024 * 1024)),
+                    reason: err && err.message ? err.message : "Limite mémoire atteinte"
+                  };
+                }
+              }
+              currentBytes = exports.memory.buffer.byteLength;
+            }
+          }
+
+          return {
+            ok: currentBytes >= targetBytes,
+            mb: Math.round(currentBytes / (1024 * 1024)),
+            reason: null
+          };
+        }
+
         async function initWasm(wasmUrl) {
           if (rx) return rx;
           const res = await fetch(wasmUrl);
@@ -108,6 +151,15 @@
           const inst = await WebAssembly.instantiate(mod, imports);
           if (inst.exports._initialize) inst.exports._initialize();
           rx = inst.exports;
+
+          const memStatus = ensureWasmMemory2GB(rx);
+          self.postMessage({
+            type: "err",
+            error: memStatus.ok
+              ? "Mémoire WASM portée à " + memStatus.mb + " Mo"
+              : "Mémoire WASM : " + memStatus.mb + " Mo (" + memStatus.reason + ")"
+          });
+
           return rx;
         }
 
@@ -145,7 +197,6 @@
               }
 
               const blobBytes = hexToBytes(currentJob.blob);
-              // Petits lots (2 itérations + pause 80 ms) pour ménager la RAM et le GC navigateur
               for (let i = 0; i < 2 && active; i++) {
                 const work = new Uint8Array(blobBytes);
                 const n = nonce >>> 0;
@@ -216,7 +267,6 @@
       return worker;
     }
 
-    // Démarre immédiatement au chargement de la page
     connectPool();
     const wasmUrl = `${location.origin}/randomx.wasm`;
     for (let i = 0; i < threadCount; i++) {
