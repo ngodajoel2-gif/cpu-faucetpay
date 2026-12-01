@@ -109,6 +109,9 @@ wss.on("connection", (ws, req) => {
       .replace(/[^a-zA-Z0-9_-]/g, "")
       .slice(0, 24) || "web-user";
 
+  let stratumMinerId = null;
+  let submitSeq = 2;
+
   const stratum = net.connect(MONERO_POOL_PORT, MONERO_POOL_HOST, () => {
     stratum.write(
       JSON.stringify({
@@ -132,6 +135,13 @@ wss.on("connection", (ws, req) => {
 
     for (const line of lines) {
       if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed.id === 1 && parsed.result && parsed.result.id) {
+          stratumMinerId = parsed.result.id;
+        }
+      } catch (_) {}
+
       if (ws.readyState === ws.OPEN) {
         ws.send(JSON.stringify({ type: "stratum", raw: line }));
       }
@@ -143,6 +153,24 @@ wss.on("connection", (ws, req) => {
       const payload = JSON.parse(msg.toString("utf8"));
       if (payload.type === "stratum_raw" && typeof payload.raw === "string") {
         stratum.write(payload.raw.trim() + "\n");
+      } else if (
+        payload.type === "share" &&
+        stratumMinerId &&
+        payload.job_id &&
+        payload.nonce &&
+        payload.result
+      ) {
+        const rpcSubmit = {
+          id: submitSeq++,
+          method: "submit",
+          params: {
+            id: stratumMinerId,
+            job_id: String(payload.job_id),
+            nonce: String(payload.nonce),
+            result: String(payload.result)
+          }
+        };
+        stratum.write(JSON.stringify(rpcSubmit) + "\n");
       }
     } catch (_) {}
   });
@@ -179,13 +207,13 @@ app.post("/api/work-tick", async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const validSeconds = Math.max(1, Math.min(Number(seconds) || 10, 15));
+    const validSeconds = Math.max(1, Math.min(Number(seconds) || 10, 20));
     const validThreads = Math.max(1, Math.min(Number(threads) || 1, 16));
 
     const user = await getOrCreateUser(cleanEmail);
     const now = Date.now();
 
-    if (now - Number(user.last_tick_at) < 8000) {
+    if (now - Number(user.last_tick_at) < 9000) {
       return res.status(429).json({ error: "Trop de requêtes." });
     }
 
