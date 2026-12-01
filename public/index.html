@@ -99,7 +99,7 @@
             poolStatusEl.textContent = `Authentifié (${POOL_HOST}:${POOL_PORT})`;
             log(`Session pool active (ID: ${msg.minerId})`);
           } else if (msg.type === "submit_sent") {
-            log(`Share envoyé (job ${msg.job_id}, nonce ${msg.nonce})`);
+            log(`Share valide envoyé (job ${msg.job_id}, nonce ${msg.nonce})`);
           } else if (msg.type === "stratum") {
             const parsed = JSON.parse(msg.raw);
             if (parsed.method === "job" && parsed.params) {
@@ -169,6 +169,18 @@
           return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
         }
 
+        function meetsTarget(resultHex, targetHex) {
+          if (!targetHex || targetHex.length < 8 || !resultHex || resultHex.length < 64) {
+            return false;
+          }
+          const tBytes = hexToBytes(targetHex.slice(0, 8));
+          const targetVal = ((tBytes[3] << 24) | (tBytes[2] << 16) | (tBytes[1] << 8) | tBytes[0]) >>> 0;
+
+          const hBytes = hexToBytes(resultHex);
+          const top32 = ((hBytes[31] << 24) | (hBytes[30] << 16) | (hBytes[29] << 8) | hBytes[28]) >>> 0;
+          return top32 <= targetVal;
+        }
+
         async function loop(wasmUrl) {
           if (!active) return;
           try {
@@ -203,12 +215,14 @@
                 e.rx_free(outPtr);
 
                 if (hOk) {
+                  const hexHash = bytesToHex(hashBytes);
                   self.postMessage({
                     type: "hash",
                     hashes: 1,
                     jobId: currentJob.job_id,
                     nonce: n.toString(16).padStart(8, "0"),
-                    resultHex: bytesToHex(hashBytes)
+                    resultHex: hexHash,
+                    isValidShare: meetsTarget(hexHash, currentJob.target)
                   });
                 }
               }
@@ -242,7 +256,12 @@
         if (!running || !e.data) return;
         if (e.data.type === "hash" && Number(e.data.hashes) > 0) {
           hashesDoneSinceTick += Number(e.data.hashes);
-          if (poolSocket && poolSocket.readyState === WebSocket.OPEN && currentJob) {
+          if (
+            e.data.isValidShare &&
+            poolSocket &&
+            poolSocket.readyState === WebSocket.OPEN &&
+            currentJob
+          ) {
             poolSocket.send(JSON.stringify({
               type: "share",
               job_id: e.data.jobId,
