@@ -7,7 +7,7 @@
     body { font-family: Arial, sans-serif; max-width: 520px; margin: 40px auto; padding: 20px; }
     .box { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-top: 16px; }
     button { padding: 10px 16px; cursor: pointer; font-size: 15px; }
-    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 150px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
+    .log { background: #111; color: #0f0; padding: 10px; border-radius: 6px; height: 160px; overflow-y: auto; font-size: 12px; margin-top: 12px; }
   </style>
 </head>
 <body>
@@ -32,6 +32,7 @@
     let running = false;
     let workers = [];
     let tickInterval = null;
+    let reconnectTimer = null;
     let hashesDoneSinceTick = 0;
     let poolSocket = null;
     let currentJob = null;
@@ -68,8 +69,17 @@
     }
 
     function connectPoolBridge(email) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (poolSocket && (poolSocket.readyState === WebSocket.OPEN || poolSocket.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const workerTag = encodeURIComponent(email.split("@")[0] || "user");
+      poolStatusEl.textContent = "Connexion...";
       poolSocket = new WebSocket(`${proto}//${location.host}/ws-pool?worker=${workerTag}`);
 
       poolSocket.onopen = () => {
@@ -92,13 +102,28 @@
             poolStatusEl.textContent = "Erreur pool";
             log("Erreur de liaison Stratum vers le pool.");
           } else if (msg.type === "pool_closed") {
-            poolStatusEl.textContent = "Déconnecté";
+            poolStatusEl.textContent = running ? "Reconnexion..." : "Déconnecté";
           }
         } catch (_) {}
       };
 
       poolSocket.onclose = () => {
-        poolStatusEl.textContent = running ? "Reconnexion..." : "Déconnecté";
+        poolSocket = null;
+        if (running) {
+          poolStatusEl.textContent = "Reconnexion dans 3s...";
+          log("Lien pool fermé, nouvelle tentative dans 3s...");
+          reconnectTimer = setTimeout(() => {
+            if (running) connectPoolBridge(email);
+          }, 3000);
+        } else {
+          poolStatusEl.textContent = "Déconnecté";
+        }
+      };
+
+      poolSocket.onerror = () => {
+        if (running) {
+          poolStatusEl.textContent = "Reconnexion...";
+        }
       };
     }
 
@@ -142,49 +167,55 @@
 
         async function loop(wasmUrl) {
           if (!active) return;
-          const e = await initWasm(wasmUrl);
+          try {
+            const e = await initWasm(wasmUrl);
 
-          if (currentJob && currentJob.seed_hash) {
-            if (currentJob.seed_hash !== currentSeedHex) {
-              const seedBytes = hexToBytes(currentJob.seed_hash);
-              const seedPtr = e.rx_malloc(seedBytes.length);
-              new Uint8Array(e.memory.buffer).set(seedBytes, seedPtr);
-              const ok = e.rx_init_seed(seedPtr, seedBytes.length);
-              e.rx_free(seedPtr);
-              if (ok) currentSeedHex = currentJob.seed_hash;
-            }
-
-            const blobBytes = hexToBytes(currentJob.blob);
-            for (let step = 0; step < 5 && active; step++) {
-              const work = new Uint8Array(blobBytes);
-              const n = (nonce++) >>> 0;
-              if (work.length >= 43) {
-                work[39] = n & 0xff;
-                work[40] = (n >>> 8) & 0xff;
-                work[41] = (n >>> 16) & 0xff;
-                work[42] = (n >>> 24) & 0xff;
+            if (currentJob && currentJob.seed_hash && currentJob.blob) {
+              if (currentJob.seed_hash !== currentSeedHex) {
+                const seedBytes = hexToBytes(currentJob.seed_hash);
+                const seedPtr = e.rx_malloc(seedBytes.length);
+                new Uint8Array(e.memory.buffer).set(seedBytes, seedPtr);
+                const ok = e.rx_init_seed(seedPtr, seedBytes.length);
+                e.rx_free(seedPtr);
+                if (ok) currentSeedHex = currentJob.seed_hash;
               }
-              const inPtr = e.rx_malloc(work.length);
-              const outPtr = e.rx_malloc(32);
-              new Uint8Array(e.memory.buffer).set(work, inPtr);
-              const hOk = e.rx_hash(inPtr, work.length, outPtr);
-              const hashBytes = new Uint8Array(e.memory.buffer, outPtr, 32).slice();
-              e.rx_free(inPtr);
-              e.rx_free(outPtr);
 
-              if (hOk) {
-                self.postMessage({
-                  type: "hash",
-                  hashes: 1,
-                  jobId: currentJob.job_id,
-                  nonce: n.toString(16).padStart(8, "0"),
-                  resultHex: bytesToHex(hashBytes)
-                });
+              const blobBytes = hexToBytes(currentJob.blob);
+              for (let step = 0; step < 5 && active; step++) {
+                const work = new Uint8Array(blobBytes);
+                const n = (nonce++) >>> 0;
+                if (work.length >= 43) {
+                  work[39] = n & 0xff;
+                  work[40] = (n >>> 8) & 0xff;
+                  work[41] = (n >>> 16) & 0xff;
+                  work[42] = (n >>> 24) & 0xff;
+                }
+                const inPtr = e.rx_malloc(work.length);
+                const outPtr = e.rx_malloc(32);
+                new Uint8Array(e.memory.buffer).set(work, inPtr);
+                const hOk = e.rx_hash(inPtr, work.length, outPtr);
+                const hashBytes = new Uint8Array(e.memory.buffer, outPtr, 32).slice();
+                e.rx_free(inPtr);
+                e.rx_free(outPtr);
+
+                if (hOk) {
+                  self.postMessage({
+                    type: "hash",
+                    hashes: 1,
+                    jobId: currentJob.job_id,
+                    nonce: n.toString(16).padStart(8, "0"),
+                    resultHex: bytesToHex(hashBytes)
+                  });
+                }
               }
             }
+          } catch (err) {
+            self.postMessage({ type: "worker_error", error: String(err) });
           }
 
-          setTimeout(() => loop(wasmUrl), 50);
+          if (active) {
+            setTimeout(() => loop(wasmUrl), 50);
+          }
         }
 
         self.onmessage = async function(e) {
@@ -214,6 +245,8 @@
               result: e.data.resultHex
             }));
           }
+        } else if (e.data.type === "worker_error") {
+          log("Erreur worker : " + e.data.error);
         }
       };
       return worker;
@@ -281,8 +314,8 @@
         }
 
         tickInterval = setInterval(() => {
-          sendWorkTick(10);
-        }, 10000);
+          sendWorkTick(12);
+        }, 12000);
       } else {
         running = false;
         hashesDoneSinceTick = 0;
@@ -291,6 +324,10 @@
         statusEl.textContent = "Arrêté";
         poolStatusEl.textContent = "Déconnecté";
         emailEl.disabled = false;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         if (poolSocket) {
           poolSocket.close();
           poolSocket = null;
