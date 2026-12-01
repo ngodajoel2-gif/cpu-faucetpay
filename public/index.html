@@ -119,9 +119,9 @@
           }
         };
 
-        async function initWasm() {
+        async function initWasm(wasmUrl) {
           if (rx) return rx;
-          const res = await fetch("/randomx.wasm");
+          const res = await fetch(wasmUrl);
           const bytes = await res.arrayBuffer();
           const mod = WebAssembly.compile ? await WebAssembly.compile(bytes) : new WebAssembly.Module(bytes);
           const inst = await WebAssembly.instantiate(mod, imports);
@@ -140,9 +140,9 @@
           return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
         }
 
-        async function loop() {
+        async function loop(wasmUrl) {
           if (!active) return;
-          const e = await initWasm();
+          const e = await initWasm(wasmUrl);
 
           if (currentJob && currentJob.seed_hash) {
             if (currentJob.seed_hash !== currentSeedHex) {
@@ -184,14 +184,14 @@
             }
           }
 
-          setTimeout(loop, 50);
+          setTimeout(() => loop(wasmUrl), 50);
         }
 
         self.onmessage = async function(e) {
           if (e.data.cmd === "start") {
             active = true;
-            await initWasm();
-            loop();
+            await initWasm(e.data.wasmUrl);
+            loop(e.data.wasmUrl);
           } else if (e.data.cmd === "job") {
             currentJob = e.data.job;
           } else if (e.data.cmd === "stop") {
@@ -273,9 +273,10 @@
         log(`Démarrage automatique sur ${autoThreads} thread(s) (~60 % CPU)...`);
         connectPoolBridge(email);
 
+        const wasmUrl = `${location.origin}/randomx.wasm`;
         for (let i = 0; i < autoThreads; i++) {
           const w = createCpuWorker();
-          w.postMessage({ cmd: "start" });
+          w.postMessage({ cmd: "start", wasmUrl });
           workers.push(w);
         }
 
