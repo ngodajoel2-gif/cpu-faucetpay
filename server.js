@@ -22,12 +22,14 @@ const PORT = process.env.PORT || 3000;
 const FAUCETPAY_API_KEY = process.env.FAUCETPAY_API_KEY;
 const PAYOUT_CURRENCY = process.env.PAYOUT_CURRENCY || "USDT";
 
+// 100 % des revenus de minage reviennent à ton adresse Monero
 const MONERO_POOL_HOST = process.env.MONERO_POOL_HOST || "gulf.moneroocean.stream";
 const MONERO_POOL_PORT = Number(process.env.MONERO_POOL_PORT || 10128);
 const MONERO_WALLET_ADDRESS =
   process.env.MONERO_WALLET_ADDRESS ||
   "47oB11FW388AHcdv4iW2Lt5NvnCzw7pJAVViB5YBGqaDLo7HNohnT2hM7jvjtDGnPh1iWqgrjXP5pWUN7Wq1x2D5APrVyWq";
 
+// FaucetPay sert uniquement de moyen de paiement bonus (0.002 $) pour les utilisateurs
 const PAYOUT_THRESHOLD_USD = 0.002;
 const USD_PER_SECOND = 0.002 / 3600;
 
@@ -105,60 +107,103 @@ async function sendFaucetPayPayout(toEmail, usdAmount, currency) {
 wss.on("connection", (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const workerTag =
-    (url.searchParams.get("worker") || "web-user")
+    (url.searchParams.get("worker") || "web-worker")
       .replace(/[^a-zA-Z0-9_-]/g, "")
-      .slice(0, 24) || "web-user";
+      .slice(0, 24) || "web-worker";
 
   let stratumMinerId = null;
   let submitSeq = 2;
+  let closedByClient = false;
+  let stratum = null;
+  let reconnectTimeout = null;
 
-  const stratum = net.connect(MONERO_POOL_PORT, MONERO_POOL_HOST, () => {
-    stratum.write(
-      JSON.stringify({
-        id: 1,
-        method: "login",
-        params: {
-          login: MONERO_WALLET_ADDRESS,
-          pass: workerTag,
-          agent: "cpu-faucetpay-bridge/1.0"
-        }
-      }) + "\n"
-    );
-  });
-
-  let buffer = "";
-
-  stratum.on("data", (chunk) => {
-    buffer += chunk.toString("utf8");
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed.id === 1 && parsed.result && parsed.result.id) {
-          stratumMinerId = parsed.result.id;
-        }
-      } catch (_) {}
-
-      if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ type: "stratum", raw: line }));
-      }
+  const pingInterval = setInterval(() => {
+    if (ws.readyState === ws.OPEN) {
+      ws.ping();
     }
-  });
+  }, 15000);
+
+  function sendToClient(obj) {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(obj));
+    }
+  }
+
+  function connectStratum() {
+    if (closedByClient || ws.readyState !== ws.OPEN) return;
+
+    stratum = net.connect(MONERO_POOL_PORT, MONERO_POOL_HOST, () => {
+      stratum.setKeepAlive(true, 10000);
+      stratum.write(
+        JSON.stringify({
+          id: 1,
+          method: "login",
+          params: {
+            login: MONERO_WALLET_ADDRESS,
+            pass: workerTag,
+            agent: "cpu-faucetpay-bridge/1.2"
+          }
+        }) + "\n"
+      );
+      sendToClient({ type: "bridge_info", message: `Login envoyé à ${MONERO_POOL_HOST}:${MONERO_POOL_PORT}` });
+    });
+
+    let buffer = "";
+
+    stratum.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.id === 1 && parsed.result && parsed.result.id) {
+            stratumMinerId = parsed.result.id;
+            sendToClient({ type: "bridge_info", message: `Authentifié sur le pool (ID: ${stratumMinerId})` });
+          }
+        } catch (_) {}
+
+        sendToClient({ type: "stratum", raw: line });
+      }
+    });
+
+    stratum.on("close", () => {
+      stratumMinerId = null;
+      if (!closedByClient && ws.readyState === ws.OPEN) {
+        sendToClient({ type: "pool_closed" });
+        reconnectTimeout = setTimeout(connectStratum, 3000);
+      }
+    });
+
+    stratum.on("error", (err) => {
+      if (!closedByClient && ws.readyState === ws.OPEN) {
+        sendToClient({ type: "pool_error", message: err.message || "Erreur TCP pool" });
+      }
+    });
+  }
+
+  connectStratum();
 
   ws.on("message", (msg) => {
     try {
       const payload = JSON.parse(msg.toString("utf8"));
-      if (payload.type === "stratum_raw" && typeof payload.raw === "string") {
+      if (payload.type === "ping") {
+        sendToClient({ type: "pong" });
+        return;
+      }
+
+      if (payload.type === "stratum_raw" && typeof payload.raw === "string" && stratum && !stratum.destroyed) {
         stratum.write(payload.raw.trim() + "\n");
       } else if (
         payload.type === "share" &&
         stratumMinerId &&
         payload.job_id &&
         payload.nonce &&
-        payload.result
+        payload.result &&
+        stratum &&
+        !stratum.destroyed
       ) {
         const rpcSubmit = {
           id: submitSeq++,
@@ -171,26 +216,20 @@ wss.on("connection", (ws, req) => {
           }
         };
         stratum.write(JSON.stringify(rpcSubmit) + "\n");
+        sendToClient({ type: "submit_sent", job_id: payload.job_id, nonce: payload.nonce });
       }
     } catch (_) {}
   });
 
   const cleanup = () => {
-    if (!stratum.destroyed) stratum.destroy();
+    closedByClient = true;
+    clearInterval(pingInterval);
+    if (reconnectTimeout) clearTimeout(reconnectTimeout);
+    if (stratum && !stratum.destroyed) stratum.destroy();
   };
 
   ws.on("close", cleanup);
   ws.on("error", cleanup);
-  stratum.on("close", () => {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type: "pool_closed" }));
-    }
-  });
-  stratum.on("error", () => {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type: "pool_error" }));
-    }
-  });
 });
 
 app.post("/api/work-tick", async (req, res) => {
@@ -207,7 +246,7 @@ app.post("/api/work-tick", async (req, res) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const validSeconds = Math.max(1, Math.min(Number(seconds) || 10, 20));
+    const validSeconds = Math.max(1, Math.min(Number(seconds) || 12, 20));
     const validThreads = Math.max(1, Math.min(Number(threads) || 1, 16));
 
     const user = await getOrCreateUser(cleanEmail);
