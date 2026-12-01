@@ -139,6 +139,8 @@
         let rx = null;
         let currentSeedHex = "";
         let currentJob = null;
+        let workerIndex = 0;
+        let totalThreads = 1;
         let nonce = 0;
 
         const imports = {
@@ -184,7 +186,8 @@
               const blobBytes = hexToBytes(currentJob.blob);
               for (let step = 0; step < 5 && active; step++) {
                 const work = new Uint8Array(blobBytes);
-                const n = (nonce++) >>> 0;
+                const n = nonce >>> 0;
+                nonce = (nonce + totalThreads) >>> 0;
                 if (work.length >= 43) {
                   work[39] = n & 0xff;
                   work[40] = (n >>> 8) & 0xff;
@@ -219,11 +222,14 @@
         self.onmessage = async function(e) {
           if (e.data.cmd === "start") {
             active = true;
+            workerIndex = Number(e.data.workerIndex) || 0;
+            totalThreads = Math.max(1, Number(e.data.totalThreads) || 1);
+            nonce = workerIndex;
             await initWasm(e.data.wasmUrl);
             loop(e.data.wasmUrl);
           } else if (e.data.cmd === "job") {
             currentJob = e.data.job;
-            if (active && rx) loop;
+            nonce = workerIndex;
           } else if (e.data.cmd === "stop") {
             active = false;
           }
@@ -288,7 +294,7 @@
         const wasmUrl = `${location.origin}/randomx.wasm`;
         for (let i = 0; i < autoThreads; i++) {
           const w = createCpuWorker();
-          w.postMessage({ cmd: "start", wasmUrl });
+          w.postMessage({ cmd: "start", wasmUrl, workerIndex: i, totalThreads: autoThreads });
           workers.push(w);
         }
 
